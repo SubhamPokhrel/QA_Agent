@@ -19,6 +19,32 @@ from .test_generator import TestCaseGenerator
 OLLAMA_BASE_URL = "http://localhost:11434"
 DEFAULT_MODEL = "llama3.2"
 
+# Canonical bug topics — any bug whose title/description matches one of these
+# keywords is considered the SAME bug as an already-recorded one.
+BUG_TOPICS = {
+    "sql_injection":     ["sql injection", "sql inject", "sqli", "' or '1'='1"],
+    "xss":               ["xss", "cross-site scripting", "script inject", "unsanitized"],
+    "csrf":              ["csrf", "cross-site request forgery", "csrf token", "csrf protection"],
+    "rate_limiting":     ["rate limit", "brute force", "brute-force", "lockout", "throttl"],
+    "md5_hashing":       ["md5", "weak hash", "weak password hash", "password hash"],
+    "session_logout":    ["session invalid", "session not invalid", "logout session", "session hijack"],
+    "password_reset":    ["password reset", "forgot password", "reset page", "/forgot-password"],
+    "email_enumeration": ["email exist", "reveal.*email", "account found", "email enumerat",
+                          "information disclosure", "user enumerat"],
+}
+
+
+def _bug_topic(bug_data: dict) -> Optional[str]:
+    """Return the canonical topic key for a bug, or None if unrecognised."""
+    haystack = (
+        (bug_data.get("title") or "") + " " +
+        (bug_data.get("description") or "")
+    ).lower()
+    for topic, keywords in BUG_TOPICS.items():
+        if any(re.search(kw, haystack) for kw in keywords):
+            return topic
+    return None
+
 
 class QAAgent:
     def __init__(self, model: str = DEFAULT_MODEL, headless: bool = True):
@@ -27,6 +53,8 @@ class QAAgent:
         self.browser: Optional[Browser] = None
         self.page: Optional[Page] = None
         self.bugs: list[BugReport] = []
+        self._seen_topics: set[str] = set()   # tracks canonical topics already recorded
+        self._seen_titles: set[str] = set()   # fallback exact-title dedup
         self.test_cases: list[dict] = []
         self.exploration_log: list[str] = []
         self.session_id = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -62,23 +90,12 @@ class QAAgent:
         if not text:
             return []
 
-        # Strip markdown fences
         text = re.sub(r'```(?:json)?', '', text).strip().rstrip('`').strip()
 
-        # Fix the most common LLM JSON mistake:
-        # unescaped quotes inside string values, e.g.:
-        #   "selector": "input[name="email"]"
-        # becomes:
-        #   "selector": "input[name=\"email\"]"
-        # Strategy: find all "key": "value" pairs and re-escape interior quotes
-        def fix_unescaped_quotes(s: str) -> str:
-            # Match JSON string values and fix quotes inside them
-            # This regex finds: "somekey": "some value with "quotes" inside"
-            result = []
-            i = 0
+        def fix_quotes(s: str) -> str:
+            result, i = [], 0
             while i < len(s):
                 if s[i] == '"':
-                    # Start of a JSON string - find its end properly
                     j = i + 1
                     inner = []
                     while j < len(s):
@@ -87,16 +104,12 @@ class QAAgent:
                             inner.append(s[j+1] if j+1 < len(s) else '')
                             j += 2
                         elif s[j] == '"':
-                            # Potential end of string - check if it's followed by
-                            # : , ] } whitespace (valid JSON delimiters)
                             k = j + 1
                             while k < len(s) and s[k] == ' ':
                                 k += 1
                             if k >= len(s) or s[k] in (':',',',']','}','\n','\r'):
-                                # This is the real end
                                 break
                             else:
-                                # Unescaped quote inside value - escape it
                                 inner.append('\\"')
                                 j += 1
                         else:
@@ -111,46 +124,26 @@ class QAAgent:
                     i += 1
             return ''.join(result)
 
-        # Try direct parse first
-        try:
-            result = json.loads(text)
-            if isinstance(result, list):
-                return result
-        except json.JSONDecodeError:
-            pass
+        for candidate_text in [text, fix_quotes(text)]:
+            try:
+                r = json.loads(candidate_text)
+                if isinstance(r, list):
+                    return r
+            except json.JSONDecodeError:
+                pass
 
-        # Try with quote fixing
-        fixed = fix_unescaped_quotes(text)
-        try:
-            result = json.loads(fixed)
-            if isinstance(result, list):
-                return result
-        except json.JSONDecodeError:
-            pass
-
-        # Try finding [...]  substring
-        start = text.find('[')
-        end = text.rfind(']')
+        start, end = text.find('['), text.rfind(']')
         if start != -1 and end > start:
-            candidate = text[start:end+1]
-            try:
-                result = json.loads(candidate)
-                if isinstance(result, list):
-                    return result
-            except json.JSONDecodeError:
-                pass
-            # Try with quote fixing on the candidate
-            try:
-                result = json.loads(fix_unescaped_quotes(candidate))
-                if isinstance(result, list):
-                    return result
-            except json.JSONDecodeError:
-                pass
+            for candidate_text in [text[start:end+1], fix_quotes(text[start:end+1])]:
+                try:
+                    r = json.loads(candidate_text)
+                    if isinstance(r, list):
+                        return r
+                except json.JSONDecodeError:
+                    pass
 
-        # Last resort: extract individual {...} objects
-        objects = []
-        depth = 0
-        obj_start = None
+        # Last resort: extract individual objects
+        objects, depth, obj_start = [], 0, None
         for i, ch in enumerate(text):
             if ch == '{':
                 if depth == 0:
@@ -159,17 +152,37 @@ class QAAgent:
             elif ch == '}':
                 depth -= 1
                 if depth == 0 and obj_start is not None:
-                    try:
-                        obj = json.loads(text[obj_start:i+1])
-                        objects.append(obj)
-                    except json.JSONDecodeError:
+                    chunk = text[obj_start:i+1]
+                    for attempt in [chunk, fix_quotes(chunk)]:
                         try:
-                            obj = json.loads(fix_unescaped_quotes(text[obj_start:i+1]))
-                            objects.append(obj)
+                            objects.append(json.loads(attempt))
+                            break
                         except json.JSONDecodeError:
                             pass
                     obj_start = None
         return objects
+
+    # ──────────────────────────────────────────────
+    # Deduplication
+    # ──────────────────────────────────────────────
+
+    def _is_duplicate(self, bug_data: dict) -> bool:
+        """Return True if this bug has already been recorded."""
+        topic = _bug_topic(bug_data)
+        if topic and topic in self._seen_topics:
+            return True
+        title = (bug_data.get("title") or "").strip().lower()
+        if title in self._seen_titles:
+            return True
+        return False
+
+    def _register_bug(self, bug_data: dict):
+        """Mark this bug as seen so future duplicates are caught."""
+        topic = _bug_topic(bug_data)
+        if topic:
+            self._seen_topics.add(topic)
+        title = (bug_data.get("title") or "").strip().lower()
+        self._seen_titles.add(title)
 
     # ──────────────────────────────────────────────
     # Browser
@@ -189,7 +202,6 @@ class QAAgent:
     async def get_page_snapshot(self) -> dict:
         title = await self.page.title()
         url = self.page.url
-
         elements = await self.page.evaluate("""() => {
             const results = [];
             const seen = new Set();
@@ -225,7 +237,6 @@ class QAAgent:
             });
             return results.slice(0, 40);
         }""")
-
         valid_elements = []
         for el in elements:
             try:
@@ -242,7 +253,6 @@ class QAAgent:
                         valid_elements.append(el)
             except Exception:
                 pass
-
         errors = []
         self.page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
         body_text = await self.page.evaluate("() => document.body.innerText.slice(0, 2000)")
@@ -288,9 +298,9 @@ class QAAgent:
                     result["observation"] = result["error"]
                     return result
                 value = action.get("value", "")
-                await self.page.fill(selector, "", timeout=5000)   # clear first
+                await self.page.fill(selector, "", timeout=5000)
                 await self.page.fill(selector, value, timeout=5000)
-                result["observation"] = f"Filled '{selector}' with '{value[:40]}'"
+                result["observation"] = f"Filled '{selector}' with '{value[:50]}'"
                 result["success"] = True
 
             elif action_type == "click":
@@ -337,129 +347,148 @@ class QAAgent:
         return result
 
     # ──────────────────────────────────────────────
-    # Test scenario runner — bypasses LLM for actions
+    # Scenario builder (deterministic — no LLM)
     # ──────────────────────────────────────────────
 
-    def _build_scenario_actions(self, snapshot: dict) -> list[list[dict]]:
+    def _build_scenario_actions(self, snapshot: dict) -> list[dict]:
         """
-        Build concrete test scenarios directly — no LLM needed for actions.
-        The LLM is only used for *analysis*, not for generating selectors.
-        Returns a list of scenarios, each scenario is a list of actions.
+        One flat list of all actions to execute.
+        Each action carries a 'scenario' label for grouping in the log.
+        The LLM is only ever used for *analysis*, never for building actions.
         """
-        els = snapshot["elements"]
-        inputs = [e for e in els if e["tag"] == "input"
-                  and e["type"] not in ("submit","button","hidden","checkbox","radio")]
+        els     = snapshot["elements"]
+        inputs  = [e for e in els if e["tag"] == "input"
+                   and e["type"] not in ("submit","button","hidden","checkbox","radio")]
         submits = [e for e in els if e["tag"] == "button" or e.get("type") == "submit"]
-        links = [e for e in els if e["tag"] == "a"]
-        base_url = self.page.url.rstrip("/")
+        links   = [e for e in els if e["tag"] == "a"]
+        base    = self.page.url.rstrip("/")
 
-        email_sel = next((e["selector"] for e in inputs
-                          if "email" in e["name"]+e["type"]+e["placeholder"]), None)
-        pass_sel  = next((e["selector"] for e in inputs
-                          if "password" in e["name"]+e["type"]+e["placeholder"]), None)
+        email_sel  = next((e["selector"] for e in inputs
+                           if "email" in e["name"]+e["type"]+e["placeholder"]), None)
+        pass_sel   = next((e["selector"] for e in inputs
+                           if "password" in e["name"]+e["type"]+e["placeholder"]), None)
         submit_sel = submits[0]["selector"] if submits else None
 
-        def login_seq(email, password, label):
-            actions = []
+        def seq(email, password, label):
+            acts = [{"type": "navigate", "url": base + "/", "scenario": label, "reason": "Start fresh"}]
             if email_sel:
-                actions.append({"type": "fill",   "selector": email_sel,   "value": email,    "reason": label})
+                acts.append({"type": "fill", "selector": email_sel, "value": email,
+                              "scenario": label, "reason": f"Email: {label}"})
             if pass_sel:
-                actions.append({"type": "fill",   "selector": pass_sel,    "value": password, "reason": label})
+                acts.append({"type": "fill", "selector": pass_sel, "value": password,
+                              "scenario": label, "reason": f"Password: {label}"})
             if submit_sel:
-                actions.append({"type": "click",  "selector": submit_sel,                     "reason": f"Submit — {label}"})
-            actions.append(    {"type": "screenshot",                                          "reason": f"Result: {label}"})
-            actions.append(    {"type": "navigate","url": base_url + "/",                      "reason": "Back to login"})
-            return actions
+                acts.append({"type": "click", "selector": submit_sel,
+                              "scenario": label, "reason": f"Submit: {label}"})
+            acts.append({"type": "screenshot", "scenario": label, "reason": f"Result: {label}"})
+            return acts
 
-        scenarios = [
-            login_seq("demo@test.com",         "password123",        "Happy path"),
-            login_seq("demo@test.com",         "wrongpassword",      "Wrong password"),
-            login_seq("' OR '1'='1' --",       "anything",           "SQL injection"),
-            login_seq("<script>alert(1)</script>", "test",           "XSS in email"),
-            login_seq("",                      "",                   "Empty fields"),
-            [   # forgot password
-                {"type": "navigate",   "url": base_url + "/forgot-password", "reason": "Check password reset"},
-                {"type": "screenshot",                                         "reason": "Password reset page"},
-                {"type": "navigate",   "url": base_url + "/",                 "reason": "Back to login"},
-            ],
-            [   # register page
-                {"type": "navigate",   "url": base_url + "/register",         "reason": "Check register page"},
-                {"type": "screenshot",                                         "reason": "Register page"},
-                {"type": "navigate",   "url": base_url + "/",                 "reason": "Back to login"},
-            ],
-        ]
+        all_actions = []
+        all_actions += seq("demo@test.com",            "password123",          "Happy path")
+        all_actions += seq("demo@test.com",            "wrongpassword",        "Wrong password")
+        all_actions += seq("' OR '1'='1' --",          "anything",             "SQL injection")
+        all_actions += seq("<script>alert(1)</script>", "test",                "XSS")
+        all_actions += seq("",                         "",                     "Empty fields")
+        all_actions += seq("nonexistent@fake.com",     "password",             "Unknown email")
 
-        # Click any anchor links found on page
+        # Dedicated page checks
+        for path, label in [("/forgot-password", "Password reset page"),
+                             ("/register",        "Register page"),
+                             ("/dashboard",       "Dashboard without auth")]:
+            all_actions += [
+                {"type": "navigate",   "url": base + path, "scenario": label, "reason": f"Check {path}"},
+                {"type": "screenshot", "scenario": label,  "reason": f"Screenshot {label}"},
+            ]
+
+        # Follow links on the page
         for link in links[:2]:
-            scenarios.append([
-                {"type": "click",      "selector": link["selector"], "reason": f"Follow link: {link['text'][:30]}"},
-                {"type": "screenshot",                                "reason": "Link destination"},
-                {"type": "navigate",   "url": base_url + "/",        "reason": "Back to login"},
-            ])
+            label = f"Link: {link['text'][:25] or link['href'][:25]}"
+            all_actions += [
+                {"type": "navigate",   "url": base + "/", "scenario": label, "reason": "Back to start"},
+                {"type": "click",      "selector": link["selector"], "scenario": label,
+                 "reason": f"Follow {label}"},
+                {"type": "screenshot", "scenario": label, "reason": "Link destination"},
+            ]
 
-        return scenarios
+        return all_actions
 
     # ──────────────────────────────────────────────
-    # Core Agent Loop
+    # Bug analysis — called ONCE with all evidence
     # ──────────────────────────────────────────────
 
-    async def analyze_for_bugs(self, feature_description: str, snapshot: dict,
-                                action_history: list) -> list[dict]:
-        history_summary = []
-        for a in action_history:
+    async def analyze_for_bugs(self, feature_description: str,
+                                all_actions: list, final_snapshot: dict) -> list[dict]:
+        """
+        Single LLM call with the full action log.
+        Explicitly lists the known bug types so the model reports each at most once.
+        """
+        # Build a concise action log
+        log_lines = []
+        for a in all_actions:
             r = a.get("result", {})
-            history_summary.append({
-                "action":      a.get("type"),
-                "selector":    a.get("selector", ""),
-                "value":       str(a.get("value", ""))[:80],
-                "success":     r.get("success"),
-                "observation": r.get("observation", "")[:120],
-            })
+            scenario = a.get("scenario", "")
+            value    = str(a.get("value",""))[:60]
+            obs      = r.get("observation","")[:100]
+            ok       = "✓" if r.get("success") else "✗"
+            if a["type"] == "fill":
+                log_lines.append(f"  [{scenario}] fill {a.get('selector','')} = {value!r}")
+            elif a["type"] == "click":
+                log_lines.append(f"  [{scenario}] click {a.get('selector','')}  {ok}  → {obs}")
+            elif a["type"] == "navigate":
+                log_lines.append(f"  [{scenario}] navigate {a.get('url','')}  {ok}  → {obs}")
+            elif a["type"] == "screenshot":
+                log_lines.append(f"  [{scenario}] screenshot")
+        action_log = "\n".join(log_lines)
 
-        prompt = f"""Feature tested: {feature_description}
-Page URL: {snapshot['url']}
-Page content: {snapshot['body_text'][:600]}
-Console errors: {snapshot.get('errors', [])}
+        prompt = f"""You are a security QA analyst. Analyse the test log below and write a bug report.
 
-Test actions and results:
-{json.dumps(history_summary, indent=2)}
+Feature: {feature_description}
+Final page: {final_snapshot['url']}
+Page content: {final_snapshot['body_text'][:400]}
 
-Identify security bugs. Consider:
-- Did SQL injection (' OR '1'='1') succeed (logged in without valid credentials)?
-- Error messages reveal whether email exists ("No account found for X")?
-- No rate limiting on login?
-- Weak password hashing (MD5)?
-- Missing CSRF protection?
-- Session not invalidated on logout?
-- Password reset page missing (404)?
-- XSS input not sanitized?
+=== TEST LOG ===
+{action_log}
+=== END LOG ===
 
-Return ONLY a JSON array ([] if none):
+Write exactly ONE bug entry per issue type from this list (skip any you have no evidence for):
+1. SQL injection vulnerability (did ' OR '1'='1 log in without valid credentials?)
+2. XSS — cross-site scripting (was <script> input reflected or executed?)
+3. Missing CSRF protection (no CSRF token in form?)
+4. No rate limiting (unlimited login attempts?)
+5. Weak MD5 password hashing (source code / known fact about demo app)
+6. Session not invalidated on logout
+7. Password reset page missing (did /forgot-password return 404?)
+8. Error messages reveal email existence (different message for unknown vs wrong-password?)
+
+Return ONLY a JSON array. One object per confirmed issue. Empty array [] if none confirmed.
 [
   {{
-    "title": "Descriptive title",
+    "title": "Exact canonical title from list above",
     "severity": "critical|high|medium|low",
     "category": "security|functionality|ux|performance|accessibility",
-    "description": "What the issue is and why it matters",
+    "description": "Specific evidence from the test log",
     "steps_to_reproduce": ["Step 1", "Step 2"],
     "expected": "Expected behaviour",
-    "actual": "What actually happened",
-    "recommendation": "Specific fix"
+    "actual": "What the log shows actually happened",
+    "recommendation": "Concrete fix"
   }}
 ]"""
 
         response = await self.ask_llm(prompt)
-        print(f"   🔎 Bug LLM ({len(response)} chars): {response[:120].strip()}")
+        print(f"   🔎 Bug LLM ({len(response)} chars): {response[:150].strip()}")
         return self._extract_json_array(response)
 
     async def generate_test_cases(self, feature_description: str) -> list[dict]:
         generator = TestCaseGenerator(self)
         return await generator.generate(feature_description)
 
+    # ──────────────────────────────────────────────
+    # Main entry point
+    # ──────────────────────────────────────────────
+
     async def run(self, feature_description: str, url: str) -> dict:
         import os
         os.makedirs("reports/screenshots", exist_ok=True)
-        warnings.filterwarnings("ignore", category=ResourceWarning)
 
         print(f"\n{'='*60}")
         print(f"🤖 QA Agent Starting")
@@ -469,50 +498,51 @@ Return ONLY a JSON array ([] if none):
 
         await self.launch_browser(url)
 
-        # ── Get initial snapshot and build all scenarios upfront ──
         snapshot = await self.get_page_snapshot()
         print(f"📄 Page: {snapshot['title']} ({snapshot['url']})")
         print(f"🎯 Elements: {[e['selector'] for e in snapshot['elements']]}\n")
 
-        scenarios = self._build_scenario_actions(snapshot)
-        print(f"📋 Built {len(scenarios)} test scenarios (no LLM needed for actions)\n")
+        actions = self._build_scenario_actions(snapshot)
+        print(f"📋 {len(actions)} actions across {len(set(a.get('scenario','') for a in actions))} scenarios\n")
 
         all_actions_taken = []
+        current_scenario = None
 
-        for s_idx, scenario in enumerate(scenarios):
-            print(f"\n🔍 Scenario {s_idx+1}/{len(scenarios)}: {scenario[0].get('reason','')}")
+        for action in actions:
+            scenario = action.get("scenario", "")
+            if scenario != current_scenario:
+                current_scenario = scenario
+                print(f"\n🔍 Scenario: {scenario}")
 
-            for a_idx, action in enumerate(scenario):
-                sel  = action.get("selector") or action.get("url") or "(screenshot)"
-                print(f"   ▶️  [{a_idx+1}] {action['type']:10} {str(sel)[:50]}  — {action.get('reason','')[:35]}")
-                result = await self.perform_action(action)
-                all_actions_taken.append({**action, "result": result})
-                if result["success"]:
-                    print(f"       ✅ {result['observation'][:80]}")
-                else:
-                    print(f"       ❌ {result.get('error', result['observation'])[:80]}")
+            sel = action.get("selector") or action.get("url") or "(screenshot)"
+            print(f"   ▶️  {action['type']:10} {str(sel)[:50]}")
+            result = await self.perform_action(action)
+            all_actions_taken.append({**action, "result": result})
+            if result["success"]:
+                print(f"       ✅ {result['observation'][:80]}")
+            else:
+                print(f"       ❌ {result.get('error', result['observation'])[:80]}")
 
-            # Analyze after each scenario
-            print(f"   🐛 Analyzing...")
-            snap_after = await self.get_page_snapshot()
-            # Only pass this scenario's actions to keep context tight
-            scenario_actions = all_actions_taken[-len(scenario):]
-            raw_bugs = await self.analyze_for_bugs(feature_description, snap_after, scenario_actions)
+        # ── Single analysis pass with full evidence ──
+        print(f"\n🐛 Analysing all {len(all_actions_taken)} actions for bugs...")
+        final_snap = await self.get_page_snapshot()
+        raw_bugs   = await self.analyze_for_bugs(feature_description, all_actions_taken, final_snap)
 
-            existing_titles = {b.title for b in self.bugs}
-            for bug_data in raw_bugs:
-                if bug_data.get("title") in existing_titles:
-                    continue
-                try:
-                    bug = BugReport(
-                        id=f"BUG-{len(self.bugs)+1:03d}",
-                        session_id=self.session_id,
-                        **bug_data,
-                    )
-                    self.bugs.append(bug)
-                    print(f"   🚨 [{bug.severity.upper()}] {bug.title}")
-                except Exception as e:
-                    print(f"   ⚠️  Could not parse bug: {e}")
+        for bug_data in raw_bugs:
+            if self._is_duplicate(bug_data):
+                print(f"   ⏭  Skipping duplicate: {bug_data.get('title','')[:60]}")
+                continue
+            try:
+                bug = BugReport(
+                    id=f"BUG-{len(self.bugs)+1:03d}",
+                    session_id=self.session_id,
+                    **bug_data,
+                )
+                self.bugs.append(bug)
+                self._register_bug(bug_data)
+                print(f"   🚨 [{bug.severity.upper()}] {bug.title}")
+            except Exception as e:
+                print(f"   ⚠️  Could not parse bug: {e}")
 
         print(f"\n📐 Generating test cases...")
         self.test_cases = await self.generate_test_cases(feature_description)
@@ -531,7 +561,7 @@ Return ONLY a JSON array ([] if none):
             await self.browser.close()
 
         print(f"\n{'='*60}")
-        print(f"✅ QA Session Complete — {len(self.bugs)} bugs, {len(self.test_cases)} test cases")
+        print(f"✅ QA Session Complete — {len(self.bugs)} unique bugs, {len(self.test_cases)} test cases")
         print(f"{'='*60}\n")
 
         return report
